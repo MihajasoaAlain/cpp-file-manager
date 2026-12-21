@@ -55,7 +55,10 @@ if(FM_BUILD_APP)
         ui/FileListModel.cpp
         ui/FileManagerWindow.cpp
         ui/FileManagerWindowOperations.cpp
+        ui/FileManagerWindowSearch.cpp
         ui/FileOperationWorker.cpp
+        ui/PropertiesDialog.cpp
+        ui/SearchWorker.cpp
         ui/IconProvider.cpp
         ui/Settings.cpp
         ui/ThemeManager.cpp

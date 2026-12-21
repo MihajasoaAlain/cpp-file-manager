@@ -26,6 +26,7 @@ if(FM_BUILD_APP)
         QtTestMain.cpp
         FileListModelTest.cpp
         FileOperationWorkerTest.cpp
+        SearchAndPropertiesTest.cpp
         FileManagerWindowTest.cpp
     )
     target_link_libraries(fm_ui_tests PRIVATE fm_ui fm_options GTest::gtest Qt6::Test)

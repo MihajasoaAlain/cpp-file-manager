@@ -30,6 +30,7 @@ struct Fixture {
     TempDir tmp;
     QStringList errors;
     QStringList confirmations;
+    std::vector<fs::path> opened;
     bool confirmAnswer = true;
     std::optional<fm::ConflictPolicy> conflictAnswer;
     int conflictQuestions = 0;
@@ -53,6 +54,7 @@ struct Fixture {
             confirmations << text;
             return confirmAnswer;
         };
+        prompts.openFile = [this](const fs::path& file) { opened.push_back(file); };
         prompts.askConflict = [this](const QString&) {
             ++conflictQuestions;
             return conflictAnswer;
@@ -61,6 +63,13 @@ struct Fixture {
     }
 
     fs::path work() const { return tmp / "work"; }
+
+    /// Runs a recursive search and waits for its results.
+    void search(const QString& text) {
+        QSignalSpy done(window.get(), &FileManagerWindow::searchFinished);
+        window->startSearch(text);
+        EXPECT_TRUE(done.wait(10000));
+    }
 
     /// Blocks until queued file operations have finished.
     void waitUntilIdle() {
@@ -419,4 +428,123 @@ TEST(FileManagerWindowOperationsTest, ManagesFavourites) {
     EXPECT_EQ(f.window->favourites(), (QStringList{docs}));
     f.window->removeFavourite(f.work() / "docs");
     EXPECT_TRUE(f.window->favourites().isEmpty());
+}
+
+// --- search --------------------------------------------------------------------
+
+TEST(FileManagerWindowSearchTest, TypingFiltersTheCurrentFolder) {
+    Fixture f;
+    f.window->navigateTo(f.work());
+
+    f.window->setSearchText("a");
+    EXPECT_EQ(f.names(), (QStringList{"a.txt"}));
+    EXPECT_EQ(f.window->statusText(), "1 file");
+
+    f.window->setSearchText("ext:md");
+    EXPECT_EQ(f.names(), (QStringList{"b.md"}));
+
+    f.window->setSearchText("");
+    EXPECT_EQ(f.names(), (QStringList{"docs", "a.txt", "b.md"}));
+    EXPECT_FALSE(f.window->showingSearchResults());
+}
+
+TEST(FileManagerWindowSearchTest, RecursiveSearchFindsNestedFiles) {
+    Fixture f;
+    f.window->navigateTo(f.work());
+    f.search("inner");
+
+    EXPECT_TRUE(f.window->showingSearchResults());
+    EXPECT_EQ(f.names(), (QStringList{"inner.txt"}));
+    EXPECT_EQ(f.window->statusText(), "1 result");
+    EXPECT_TRUE(f.window->model()->showLocation());
+    EXPECT_EQ(f.window->currentPath(), f.work()) << "searching does not navigate";
+}
+
+TEST(FileManagerWindowSearchTest, SearchByExtensionAndGlob) {
+    Fixture f;
+    f.window->navigateTo(f.work());
+    f.search("ext:txt");
+    EXPECT_EQ(f.names(), (QStringList{"a.txt", "inner.txt"}));
+
+    f.search("*.md");
+    EXPECT_EQ(f.names(), (QStringList{"b.md"}));
+
+    f.search("nothing-like-this");
+    EXPECT_TRUE(f.names().isEmpty());
+    EXPECT_EQ(f.window->statusText(), "No results");
+}
+
+TEST(FileManagerWindowSearchTest, HiddenFilesFollowTheViewSetting) {
+    Fixture f;
+    f.window->navigateTo(f.work());
+    f.search("hidden");
+    EXPECT_TRUE(f.names().isEmpty());
+
+    f.window->setShowHidden(true);
+    f.search("hidden");
+    EXPECT_EQ(f.names(), (QStringList{".hidden"}));
+}
+
+TEST(FileManagerWindowSearchTest, ClearingTheSearchRestoresTheFolder) {
+    Fixture f;
+    f.window->navigateTo(f.work());
+    f.search("inner");
+    f.window->clearSearch();
+
+    EXPECT_FALSE(f.window->showingSearchResults());
+    EXPECT_EQ(f.names(), (QStringList{"docs", "a.txt", "b.md"}));
+    EXPECT_FALSE(f.window->model()->showLocation());
+    EXPECT_EQ(f.window->statusText(), "1 folder, 2 files");
+}
+
+TEST(FileManagerWindowSearchTest, NavigatingLeavesTheSearch) {
+    Fixture f;
+    f.window->navigateTo(f.work());
+    f.search("inner");
+    f.window->activate(f.window->model()->index(0, 0)); // a file: opened, view stays
+    EXPECT_EQ(f.opened, (std::vector<fs::path>{f.work() / "docs/inner.txt"}));
+    EXPECT_TRUE(f.window->showingSearchResults());
+    f.window->navigateTo(f.work() / "docs");
+
+    EXPECT_FALSE(f.window->showingSearchResults());
+    EXPECT_EQ(f.names(), (QStringList{"inner.txt"}));
+    EXPECT_FALSE(f.window->model()->showLocation());
+}
+
+TEST(FileManagerWindowSearchTest, RevealShowsTheContainingFolder) {
+    Fixture f;
+    f.window->navigateTo(f.work());
+    f.search("inner");
+    f.window->selectPaths({f.work() / "docs/inner.txt"});
+    f.window->revealSelection();
+
+    EXPECT_EQ(f.window->currentPath(), f.work() / "docs");
+    EXPECT_EQ(f.window->selectedPaths(), (std::vector<fs::path>{f.work() / "docs/inner.txt"}));
+}
+
+TEST(FileManagerWindowSearchTest, DeletingFromResultsUpdatesThem) {
+    Fixture f;
+    f.window->navigateTo(f.work());
+    f.search("ext:txt");
+    f.window->selectPaths({f.work() / "docs/inner.txt"});
+
+    QSignalSpy searched(f.window.get(), &FileManagerWindow::searchFinished);
+    f.window->deleteSelectionPermanently();
+    f.waitUntilIdle();
+    if (searched.isEmpty()) {
+        ASSERT_TRUE(searched.wait(10000));
+    }
+
+    EXPECT_FALSE(fs::exists(f.work() / "docs/inner.txt"));
+    EXPECT_TRUE(f.window->showingSearchResults());
+    EXPECT_EQ(f.names(), (QStringList{"a.txt"}));
+}
+
+TEST(FileManagerWindowSearchTest, FilterSurvivesRefresh) {
+    Fixture f;
+    f.window->navigateTo(f.work());
+    f.window->setSearchText("txt");
+    f.tmp.writeFile("work/zzz.txt");
+    f.window->refresh();
+    EXPECT_EQ(f.names(), (QStringList{"a.txt", "zzz.txt"}));
 }

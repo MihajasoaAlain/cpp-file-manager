@@ -1,6 +1,7 @@
 #pragma once
 
 #include "FileOperationWorker.hpp"
+#include "SearchWorker.hpp"
 #include "Settings.hpp"
 #include "ThemeManager.hpp"
 #include "core/FileExplorer.hpp"
@@ -51,6 +52,8 @@ struct UserPrompts {
     /// Asks what to do about items that already exist at the destination;
     /// nullopt cancels them.
     std::function<std::optional<ConflictPolicy>(const QString& description)> askConflict;
+    /// Opens a file with the desktop's default application.
+    std::function<void(const std::filesystem::path& file)> openFile;
 };
 
 /// The main window. It owns widgets and translates user gestures into calls
@@ -95,6 +98,16 @@ public:
     /// True while a copy, move or delete is running or queued.
     bool isBusy() const { return busy_ || !pending_.empty(); }
 
+    // --- search
+    /// Sets the search field, which filters the current folder as you type.
+    void setSearchText(const QString& text);
+    /// Searches below the current folder in the background; what Enter does
+    /// in the search field. Results replace the folder contents.
+    void startSearch(const QString& text);
+    /// Leaves filter or search-result mode and shows the folder again.
+    void clearSearch();
+    bool showingSearchResults() const { return mode_ == ContentMode::Results; }
+
     QStringList favourites() const;
     void addFavourite(const std::filesystem::path& folder);
     void removeFavourite(const std::filesystem::path& folder);
@@ -103,6 +116,9 @@ signals:
     void operationRequested(const fm::OperationRequest& request);
     /// Emitted when the last running or queued operation has finished.
     void operationsIdle();
+    void searchRequested(const fm::SearchQuery& query, quint64 generation);
+    /// Emitted when the newest search has delivered all its results.
+    void searchFinished();
 
 public slots:
     void copySelection();
@@ -115,6 +131,9 @@ public slots:
     void newFolder();
     void newFile();
     void renameSelected();
+    /// Opens the folder containing the selected item and selects it there.
+    void revealSelection();
+    void showProperties();
 
     void goBack();
     void goForward();
@@ -161,6 +180,22 @@ private:
     void updateActionStates();
     void showContextMenu(const QPoint& position);
     void showSidebarContextMenu(const QPoint& position);
+
+    /// What the views currently show.
+    enum class ContentMode {
+        Folder,  ///< the whole current folder
+        Filter,  ///< the current folder narrowed by the search field
+        Results, ///< results of a recursive search
+    };
+    void createSearchActions();
+    void startSearchWorker();
+    void onSearchTextChanged(const QString& text);
+    void applyFilter(const QString& text);
+    void leaveSearch();
+    void onSearchMatches(quint64 generation, const fm::EntryBatch& entries);
+    void onSearchFinished(quint64 generation, const fm::SearchStats& stats);
+    void onSearchFailed(quint64 generation, const QString& message);
+    void updateTitle();
 
     std::shared_ptr<IFileExplorer> explorer_;
     std::shared_ptr<IFileOperations> operations_;
@@ -217,6 +252,19 @@ private:
     QLabel* progressLabel_ = nullptr;
     QProgressBar* progressBar_ = nullptr;
     QToolButton* cancelButton_ = nullptr;
+
+    // Search: its own worker thread, so that a long search and a long copy
+    // do not wait for each other.
+    static constexpr std::size_t kMaxSearchResults = 10000;
+    ContentMode mode_ = ContentMode::Folder;
+    std::vector<FileEntry> folderEntries_; ///< unfiltered listing of current_
+    QThread searchThread_;
+    SearchWorker* searchWorker_ = nullptr; ///< lives on searchThread_
+    quint64 searchGeneration_ = 0;
+    QString searchStatus_;
+    QAction* recursiveSearchAction_ = nullptr;
+    QAction* revealAction_ = nullptr;
+    QAction* propertiesAction_ = nullptr;
 };
 
 } // namespace fm

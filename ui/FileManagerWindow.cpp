@@ -50,6 +50,14 @@ QString counted(int n, const char* singular, const char* plural) {
     return QStringLiteral("%1 %2").arg(n).arg(QLatin1String(n == 1 ? singular : plural));
 }
 
+} // namespace
+
+QString countedNoun(int n, const char* singular, const char* plural) {
+    return counted(n, singular, plural);
+}
+
+namespace {
+
 QString describe(const Error& error) {
     return QStringLiteral("%1\n\n%2: %3")
         .arg(toQString(error.path), QString::fromUtf8(toString(error.code).data(),
@@ -71,6 +79,10 @@ FileManagerWindow::FileManagerWindow(std::shared_ptr<IFileExplorer> explorer,
     prompts_.showError = [this](const QString& title, const QString& text) {
         QMessageBox::warning(this, title, text);
     };
+    prompts_.openFile = [](const fs::path& file) {
+        // Hands the file to the desktop's default application.
+        QDesktopServices::openUrl(QUrl::fromLocalFile(toQString(file)));
+    };
     prompts_.confirm = [this](const QString& title, const QString& text, bool destructive) {
         QMessageBox box(destructive ? QMessageBox::Warning : QMessageBox::Question, title, text,
                         QMessageBox::Yes | QMessageBox::Cancel, this);
@@ -85,6 +97,7 @@ FileManagerWindow::FileManagerWindow(std::shared_ptr<IFileExplorer> explorer,
     model_ = new FileListModel(this);
     createActions();
     createOperationActions();
+    createSearchActions();
     createMenus();
     createToolBar();
     createCentralWidget();
@@ -92,6 +105,7 @@ FileManagerWindow::FileManagerWindow(std::shared_ptr<IFileExplorer> explorer,
     populateSidebar();
     restoreSettings();
     startWorker();
+    startSearchWorker();
     updateNavigationActions();
     updateActionStates();
 }
@@ -102,6 +116,9 @@ FileManagerWindow::~FileManagerWindow() {
     worker_->cancel();
     workerThread_.quit();
     workerThread_.wait();
+    searchWorker_->cancelAll();
+    searchThread_.quit();
+    searchThread_.wait();
 }
 
 void FileManagerWindow::setPrompts(UserPrompts prompts) {
@@ -109,6 +126,7 @@ void FileManagerWindow::setPrompts(UserPrompts prompts) {
     if (prompts.confirm) prompts_.confirm = std::move(prompts.confirm);
     if (prompts.askText) prompts_.askText = std::move(prompts.askText);
     if (prompts.askConflict) prompts_.askConflict = std::move(prompts.askConflict);
+    if (prompts.openFile) prompts_.openFile = std::move(prompts.openFile);
 }
 
 // --- construction ----------------------------------------------------------
@@ -187,7 +205,9 @@ void FileManagerWindow::createMenus() {
     file->addAction(newFileAction_);
     file->addSeparator();
     file->addAction(openAction_);
+    file->addAction(revealAction_);
     file->addAction(renameAction_);
+    file->addAction(propertiesAction_);
     file->addSeparator();
     file->addAction(trashAction_);
     file->addAction(deleteAction_);
@@ -202,6 +222,7 @@ void FileManagerWindow::createMenus() {
     edit->addAction(selectAllAction_);
     edit->addSeparator();
     edit->addAction(focusSearchAction_);
+    edit->addAction(recursiveSearchAction_);
 
     QMenu* view = menuBar()->addMenu(tr("&View"));
     view->addAction(listViewAction_);
@@ -255,6 +276,17 @@ void FileManagerWindow::createToolBar() {
     searchBar_->setFixedWidth(280);
     searchBar_->addAction(themeIcon("edit-find", QStyle::SP_FileDialogContentsView),
                           QLineEdit::LeadingPosition);
+    connect(searchBar_, &QLineEdit::textChanged, this, &FileManagerWindow::onSearchTextChanged);
+    connect(searchBar_, &QLineEdit::returnPressed, this,
+            [this] { startSearch(searchBar_->text()); });
+    auto* leave = new QAction(searchBar_);
+    leave->setShortcut(QKeySequence(Qt::Key_Escape));
+    leave->setShortcutContext(Qt::WidgetShortcut);
+    connect(leave, &QAction::triggered, this, [this] {
+        clearSearch();
+        views_->currentWidget()->setFocus();
+    });
+    searchBar_->addAction(leave);
     bar->addWidget(searchBar_);
 
     bar->addSeparator();
@@ -497,6 +529,9 @@ Result<bool> FileManagerWindow::load(const fs::path& path) {
 
 void FileManagerWindow::showEntries(const fs::path& path, std::vector<FileEntry> entries) {
     current_ = path;
+    mode_ = ContentMode::Folder;
+    if (searchWorker_ != nullptr) searchWorker_->setCurrentGeneration(++searchGeneration_);
+    folderEntries_ = entries;
     model_->setShowLocation(false);
     model_->setEntries(std::move(entries));
 
@@ -505,8 +540,7 @@ void FileManagerWindow::showEntries(const fs::path& path, std::vector<FileEntry>
         const QSignalBlocker blocker(searchBar_);
         searchBar_->clear();
     }
-    const QString name = path.has_filename() ? toQString(path.filename()) : toQString(path);
-    setWindowTitle(tr("%1 — File Manager").arg(name));
+    updateTitle();
     updateNavigationActions();
     highlightSidebar();
     updateStatus();
@@ -581,7 +615,12 @@ void FileManagerWindow::goHome() { navigateTo(FileExplorer::homeDirectory()); }
 
 void FileManagerWindow::refresh() {
     if (current_.empty()) return;
+    if (mode_ == ContentMode::Results) {
+        startSearch(searchBar_->text()); // results are refreshed by searching again
+        return;
+    }
     const std::vector<fs::path> selection = selectedPaths();
+    const QString filter = mode_ == ContentMode::Filter ? searchBar_->text() : QString();
 
     // The folder may have been deleted or made unreadable behind our back:
     // fall back to the nearest ancestor that can still be shown.
@@ -600,6 +639,13 @@ void FileManagerWindow::refresh() {
         updateNavigationActions();
         statusBar()->showMessage(tr("The folder is no longer available."), 5000);
     }
+    if (!filter.isEmpty()) {
+        {
+            const QSignalBlocker blocker(searchBar_);
+            searchBar_->setText(filter);
+        }
+        applyFilter(filter);
+    }
     selectPaths(selection);
 }
 
@@ -609,8 +655,7 @@ void FileManagerWindow::activate(const QModelIndex& index) {
     if (entry.isDirectory()) {
         navigateTo(entry.path);
     } else {
-        // Hands the file to the desktop's default application.
-        QDesktopServices::openUrl(QUrl::fromLocalFile(toQString(entry.path)));
+        prompts_.openFile(entry.path);
     }
 }
 
@@ -716,6 +761,10 @@ void FileManagerWindow::selectPaths(const std::vector<fs::path>& paths) {
 
 void FileManagerWindow::updateStatus() {
     const std::vector<fs::path> selected = selectedPaths();
+    if (selected.empty() && mode_ == ContentMode::Results) {
+        statusLabel_->setText(searchStatus_);
+        return;
+    }
     if (!selected.empty()) {
         std::uintmax_t bytes = 0;
         bool anyFile = false;

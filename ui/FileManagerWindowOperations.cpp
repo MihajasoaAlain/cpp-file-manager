@@ -172,6 +172,7 @@ void FileManagerWindow::updateActionStates() {
     trashAction_->setEnabled(any);
     deleteAction_->setEnabled(any);
     renameAction_->setEnabled(selected.size() == 1);
+    revealAction_->setEnabled(selected.size() == 1);
     pasteAction_->setEnabled(canPaste());
 }
 
@@ -457,6 +458,7 @@ void FileManagerWindow::showContextMenu(const QPoint& position) {
     QMenu menu(this);
     if (index.isValid()) {
         menu.addAction(openAction_);
+        if (mode_ == ContentMode::Results) menu.addAction(revealAction_);
         menu.addSeparator();
         menu.addAction(cutAction_);
         menu.addAction(copyAction_);
@@ -469,6 +471,8 @@ void FileManagerWindow::showContextMenu(const QPoint& position) {
             menu.addSeparator();
             menu.addAction(addFavouriteAction_);
         }
+        menu.addSeparator();
+        menu.addAction(propertiesAction_);
     } else {
         menu.addAction(newFolderAction_);
         menu.addAction(newFileAction_);
@@ -478,6 +482,7 @@ void FileManagerWindow::showContextMenu(const QPoint& position) {
         menu.addSeparator();
         menu.addAction(refreshAction_);
         menu.addAction(addFavouriteAction_);
+        menu.addAction(propertiesAction_);
     }
     menu.exec(view->viewport()->mapToGlobal(position));
 }
