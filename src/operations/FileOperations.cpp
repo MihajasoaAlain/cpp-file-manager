@@ -1,6 +1,7 @@
 #include "operations/FileOperations.hpp"
 
 #include "core/FileExplorer.hpp"
+#include "core/PathUtils.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -28,16 +29,6 @@ bool occupied(const fs::path& p) {
     return fs::exists(fs::symlink_status(p, ec));
 }
 
-/// Absolute, without "." / ".." components and without a trailing slash.
-fs::path normalized(const fs::path& p) {
-    std::error_code ec;
-    fs::path abs = fs::absolute(p, ec);
-    if (ec) return p;
-    abs = abs.lexically_normal();
-    if (!abs.has_filename() && abs.has_relative_path()) abs = abs.parent_path();
-    return abs;
-}
-
 Error invalidName(const fs::path& where, const std::string& name) {
     return makeError(ErrorCode::InvalidArgument, where / name,
                      "Invalid name: a name cannot be empty, \".\" or \"..\", contain \"/\" "
@@ -56,10 +47,10 @@ bool FileOperations::isValidName(std::string_view name) {
 
 bool FileOperations::isProtectedPath(const fs::path& p) {
     if (p.empty()) return true;
-    const fs::path n = normalized(p);
+    const fs::path n = normalizedPath(p);
     if (n == n.root_path()) return true;
     if (n.parent_path() == n.root_path()) return true;
-    return n == normalized(FileExplorer::homeDirectory());
+    return n == normalizedPath(FileExplorer::homeDirectory());
 }
 
 fs::path FileOperations::uniquePath(const fs::path& p) {
@@ -235,14 +226,6 @@ private:
 
 bool sameObject(const struct stat& a, const struct stat& b) {
     return a.st_dev == b.st_dev && a.st_ino == b.st_ino;
-}
-
-/// True when `child` is `parent` or lies below it. Compares whole path
-/// components, so "/data-backup" is not inside "/data".
-bool isWithin(const fs::path& child, const fs::path& parent) {
-    const auto [p, c] = std::mismatch(parent.begin(), parent.end(), child.begin(), child.end());
-    (void)c;
-    return p == parent.end();
 }
 
 bool copyItem(Job& job, const fs::path& src, const fs::path& dest, bool merge);
@@ -479,7 +462,7 @@ std::optional<Target> resolveTarget(Transfer kind, const fs::path& src, const fs
     }
     const bool srcIsDir = S_ISDIR(target.sourceStat.st_mode);
 
-    const fs::path name = normalized(src).filename();
+    const fs::path name = normalizedPath(src).filename();
     if (name.empty()) {
         report.errors.push_back(
             makeError(ErrorCode::InvalidArgument, src, "The filesystem root cannot be transferred"));
@@ -672,9 +655,26 @@ OperationReport FileOperations::move(const std::vector<fs::path>& sources, const
     return report;
 }
 
-OperationReport FileOperations::remove(const std::vector<fs::path>&, const OperationContext&) {
+OperationReport FileOperations::remove(const std::vector<fs::path>& sources,
+                                       const OperationContext& ctx) {
     OperationReport report;
-    report.errors.push_back(makeError(ErrorCode::IoError, {}, "Not implemented"));
+    Job job(ctx, report);
+    Totals totals;
+    for (const fs::path& src : sources) {
+        if (!isProtectedPath(src)) measure(src, totals);
+    }
+    job.addTotals(totals);
+
+    for (const fs::path& src : sources) {
+        if (job.cancelled()) break;
+        // Checked here, in the engine, so that no caller can bypass it.
+        if (isProtectedPath(src)) {
+            report.errors.push_back(makeError(ErrorCode::Protected, src,
+                                              "This location is protected and cannot be deleted"));
+            continue;
+        }
+        if (removeTree(&job, src, report.errors)) ++report.succeeded;
+    }
     return report;
 }
 
