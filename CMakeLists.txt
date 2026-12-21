@@ -32,6 +32,7 @@ endif()
 # ---------------------------------------------------------------------------
 add_library(fm_core STATIC
     src/core/Error.cpp
+    src/core/FileExplorer.cpp
     src/navigation/NavigationManager.cpp
 )
 target_include_directories(fm_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
