@@ -1,5 +1,6 @@
 #pragma once
 
+#include "FileOperationWorker.hpp"
 #include "Settings.hpp"
 #include "ThemeManager.hpp"
 #include "core/FileExplorer.hpp"
@@ -10,10 +11,14 @@
 #include <QMainWindow>
 #include <QModelIndex>
 #include <QString>
+#include <QStringList>
+#include <QThread>
 
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <vector>
 
 class QAction;
@@ -22,6 +27,9 @@ class QLineEdit;
 class QListView;
 class QListWidget;
 class QListWidgetItem;
+class QPoint;
+class QProgressBar;
+class QToolButton;
 class QSplitter;
 class QStackedWidget;
 class QTreeView;
@@ -36,6 +44,13 @@ struct UserPrompts {
     std::function<void(const QString& title, const QString& text)> showError;
     /// `destructive` marks questions whose safe answer is "no".
     std::function<bool(const QString& title, const QString& text, bool destructive)> confirm;
+    /// Asks for a name; nullopt when the user cancels.
+    std::function<std::optional<QString>(const QString& title, const QString& label,
+                                         const QString& initial)>
+        askText;
+    /// Asks what to do about items that already exist at the destination;
+    /// nullopt cancels them.
+    std::function<std::optional<ConflictPolicy>(const QString& description)> askConflict;
 };
 
 /// The main window. It owns widgets and translates user gestures into calls
@@ -71,7 +86,36 @@ public:
     std::vector<std::filesystem::path> selectedPaths() const;
     void selectPaths(const std::vector<std::filesystem::path>& paths);
 
+    // --- file operations. The public functions below do the work without
+    // asking for names; the matching menu actions prompt first.
+    bool createFolder(const QString& name);
+    bool createFile(const QString& name);
+    bool renamePath(const std::filesystem::path& path, const QString& newName);
+    bool canPaste() const;
+    /// True while a copy, move or delete is running or queued.
+    bool isBusy() const { return busy_ || !pending_.empty(); }
+
+    QStringList favourites() const;
+    void addFavourite(const std::filesystem::path& folder);
+    void removeFavourite(const std::filesystem::path& folder);
+
+signals:
+    void operationRequested(const fm::OperationRequest& request);
+    /// Emitted when the last running or queued operation has finished.
+    void operationsIdle();
+
 public slots:
+    void copySelection();
+    void cutSelection();
+    void paste();
+    /// Moves the selection to the trash, after confirmation.
+    void trashSelection();
+    /// Deletes the selection for good, after confirmation.
+    void deleteSelectionPermanently();
+    void newFolder();
+    void newFile();
+    void renameSelected();
+
     void goBack();
     void goForward();
     void goUp();
@@ -104,6 +148,19 @@ private:
     void onSidebarItemActivated(QListWidgetItem* item);
     void onSortIndicatorChanged();
     void reportError(const QString& title, const Error& error);
+
+    void createOperationActions();
+    void startWorker();
+    void enqueue(OperationRequest request, bool atFront = false);
+    void startNextOperation();
+    void onOperationProgress(quint64 bytesDone, quint64 bytesTotal, int itemsDone, int itemsTotal,
+                             const QString& currentItem);
+    void onOperationFinished(const fm::OperationRequest& request,
+                             const fm::OperationReport& report);
+    void setClipboard(const std::vector<std::filesystem::path>& paths, bool cut);
+    void updateActionStates();
+    void showContextMenu(const QPoint& position);
+    void showSidebarContextMenu(const QPoint& position);
 
     std::shared_ptr<IFileExplorer> explorer_;
     std::shared_ptr<IFileOperations> operations_;
@@ -139,6 +196,27 @@ private:
     QAction* focusAddressAction_ = nullptr;
     QAction* focusSearchAction_ = nullptr;
     QAction* quitAction_ = nullptr;
+
+    QAction* openAction_ = nullptr;
+    QAction* cutAction_ = nullptr;
+    QAction* copyAction_ = nullptr;
+    QAction* pasteAction_ = nullptr;
+    QAction* renameAction_ = nullptr;
+    QAction* trashAction_ = nullptr;
+    QAction* deleteAction_ = nullptr;
+    QAction* newFolderAction_ = nullptr;
+    QAction* newFileAction_ = nullptr;
+    QAction* selectAllAction_ = nullptr;
+    QAction* addFavouriteAction_ = nullptr;
+
+    // Asynchronous operations: one worker on one thread, fed from a queue.
+    QThread workerThread_;
+    FileOperationWorker* worker_ = nullptr; ///< lives on workerThread_, deleted with it
+    std::deque<OperationRequest> pending_;
+    bool busy_ = false;
+    QLabel* progressLabel_ = nullptr;
+    QProgressBar* progressBar_ = nullptr;
+    QToolButton* cancelButton_ = nullptr;
 };
 
 } // namespace fm

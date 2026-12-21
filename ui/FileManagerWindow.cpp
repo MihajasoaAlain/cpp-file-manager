@@ -19,12 +19,14 @@
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
+#include <QProgressBar>
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QStandardPaths>
 #include <QStatusBar>
 #include <QStyle>
 #include <QToolBar>
+#include <QToolButton>
 #include <QTreeView>
 #include <QUrl>
 
@@ -37,6 +39,7 @@ namespace fm {
 namespace {
 
 const int kSidebarPathRole = Qt::UserRole + 1;
+const int kSidebarFavouriteRole = Qt::UserRole + 2;
 
 QIcon themeIcon(const char* name, QStyle::StandardPixmap fallback) {
     return QIcon::fromTheme(QLatin1String(name), QApplication::style()->standardIcon(fallback));
@@ -81,20 +84,31 @@ FileManagerWindow::FileManagerWindow(std::shared_ptr<IFileExplorer> explorer,
 
     model_ = new FileListModel(this);
     createActions();
+    createOperationActions();
     createMenus();
     createToolBar();
     createCentralWidget();
     createStatusBar();
     populateSidebar();
     restoreSettings();
+    startWorker();
     updateNavigationActions();
+    updateActionStates();
 }
 
-FileManagerWindow::~FileManagerWindow() = default;
+FileManagerWindow::~FileManagerWindow() {
+    // Stop any running operation at its next checkpoint, then let the thread
+    // finish; the worker is deleted by the thread's finished() signal.
+    worker_->cancel();
+    workerThread_.quit();
+    workerThread_.wait();
+}
 
 void FileManagerWindow::setPrompts(UserPrompts prompts) {
     if (prompts.showError) prompts_.showError = std::move(prompts.showError);
     if (prompts.confirm) prompts_.confirm = std::move(prompts.confirm);
+    if (prompts.askText) prompts_.askText = std::move(prompts.askText);
+    if (prompts.askConflict) prompts_.askConflict = std::move(prompts.askConflict);
 }
 
 // --- construction ----------------------------------------------------------
@@ -169,11 +183,24 @@ void FileManagerWindow::createActions() {
 
 void FileManagerWindow::createMenus() {
     QMenu* file = menuBar()->addMenu(tr("&File"));
-    file->setObjectName(QStringLiteral("fileMenu"));
+    file->addAction(newFolderAction_);
+    file->addAction(newFileAction_);
+    file->addSeparator();
+    file->addAction(openAction_);
+    file->addAction(renameAction_);
+    file->addSeparator();
+    file->addAction(trashAction_);
+    file->addAction(deleteAction_);
+    file->addSeparator();
     file->addAction(quitAction_);
 
     QMenu* edit = menuBar()->addMenu(tr("&Edit"));
-    edit->setObjectName(QStringLiteral("editMenu"));
+    edit->addAction(cutAction_);
+    edit->addAction(copyAction_);
+    edit->addAction(pasteAction_);
+    edit->addSeparator();
+    edit->addAction(selectAllAction_);
+    edit->addSeparator();
     edit->addAction(focusSearchAction_);
 
     QMenu* view = menuBar()->addMenu(tr("&View"));
@@ -192,6 +219,7 @@ void FileManagerWindow::createMenus() {
     go->addAction(homeAction_);
     go->addSeparator();
     go->addAction(focusAddressAction_);
+    go->addAction(addFavouriteAction_);
 }
 
 void FileManagerWindow::createToolBar() {
@@ -244,6 +272,9 @@ void FileManagerWindow::createCentralWidget() {
     sidebar_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     connect(sidebar_, &QListWidget::itemClicked, this, &FileManagerWindow::onSidebarItemActivated);
     connect(sidebar_, &QListWidget::itemActivated, this, &FileManagerWindow::onSidebarItemActivated);
+    sidebar_->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(sidebar_, &QWidget::customContextMenuRequested, this,
+            &FileManagerWindow::showSidebarContextMenu);
 
     listView_ = new QTreeView(this);
     listView_->setModel(model_);
@@ -284,11 +315,16 @@ void FileManagerWindow::createCentralWidget() {
     for (QAbstractItemView* view : {static_cast<QAbstractItemView*>(listView_),
                                     static_cast<QAbstractItemView*>(gridView_)}) {
         connect(view, &QAbstractItemView::activated, this, &FileManagerWindow::activate);
+        connect(view, &QWidget::customContextMenuRequested, this,
+                &FileManagerWindow::showContextMenu);
     }
     connect(listView_->header(), &QHeaderView::sortIndicatorChanged, this,
             &FileManagerWindow::onSortIndicatorChanged);
     connect(listView_->selectionModel(), &QItemSelectionModel::selectionChanged, this,
             &FileManagerWindow::updateStatus);
+    connect(listView_->selectionModel(), &QItemSelectionModel::selectionChanged, this,
+            &FileManagerWindow::updateActionStates);
+    connect(model_, &QAbstractItemModel::modelReset, this, &FileManagerWindow::updateActionStates);
     connect(model_, &QAbstractItemModel::modelReset, this, &FileManagerWindow::updateStatus);
     connect(model_, &QAbstractItemModel::rowsInserted, this, &FileManagerWindow::updateStatus);
 
@@ -310,6 +346,24 @@ void FileManagerWindow::createStatusBar() {
     statusLabel_ = new QLabel(this);
     statusBar()->addWidget(statusLabel_, 1);
     statusBar()->setSizeGripEnabled(false);
+
+    progressLabel_ = new QLabel(this);
+    progressBar_ = new QProgressBar(this);
+    progressBar_->setFixedWidth(200);
+    progressBar_->setTextVisible(false);
+    cancelButton_ = new QToolButton(this);
+    cancelButton_->setText(tr("Cancel"));
+    cancelButton_->setToolTip(tr("Stop the running operation"));
+    connect(cancelButton_, &QToolButton::clicked, this, [this] {
+        pending_.clear();
+        worker_->cancel();
+    });
+    for (QWidget* widget : {static_cast<QWidget*>(progressLabel_),
+                            static_cast<QWidget*>(progressBar_),
+                            static_cast<QWidget*>(cancelButton_)}) {
+        statusBar()->addPermanentWidget(widget);
+        widget->hide();
+    }
 }
 
 void FileManagerWindow::populateSidebar() {
@@ -328,6 +382,7 @@ void FileManagerWindow::populateSidebar() {
         auto* item = new QListWidgetItem(themeIcon(icon, fallback), label, sidebar_);
         item->setData(kSidebarPathRole, toQString(path));
         item->setToolTip(toQString(path));
+        return item;
     };
 
     addHeader(tr("Places"));
@@ -365,7 +420,8 @@ void FileManagerWindow::populateSidebar() {
         addHeader(tr("Favourites"));
         for (const QString& favourite : favourites) {
             const fs::path path = toPath(favourite);
-            addPlace(toQString(path.filename()), path, "folder-favorites", QStyle::SP_DirLinkIcon);
+            addPlace(toQString(path.filename()), path, "folder-favorites", QStyle::SP_DirLinkIcon)
+                ->setData(kSidebarFavouriteRole, true);
         }
     }
     highlightSidebar();
@@ -413,6 +469,12 @@ void FileManagerWindow::restoreSettings() {
 }
 
 void FileManagerWindow::closeEvent(QCloseEvent* event) {
+    if (isBusy() && !prompts_.confirm(tr("Operation in progress"),
+                                      tr("A file operation is still running. Stop it and quit?"),
+                                      true)) {
+        event->ignore();
+        return;
+    }
     settings_->setWindowGeometry(saveGeometry());
     settings_->setSplitterState(splitter_->saveState());
     QMainWindow::closeEvent(event);

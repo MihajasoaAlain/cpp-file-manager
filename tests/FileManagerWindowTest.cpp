@@ -11,9 +11,11 @@
 
 #include <gtest/gtest.h>
 
+#include <QSignalSpy>
 #include <QStringList>
 
 #include <memory>
+#include <optional>
 
 namespace fs = std::filesystem;
 using fm::FileListModel;
@@ -27,6 +29,10 @@ namespace {
 struct Fixture {
     TempDir tmp;
     QStringList errors;
+    QStringList confirmations;
+    bool confirmAnswer = true;
+    std::optional<fm::ConflictPolicy> conflictAnswer;
+    int conflictQuestions = 0;
     std::unique_ptr<FileManagerWindow> window;
 
     Fixture() {
@@ -43,11 +49,25 @@ struct Fixture {
 
         fm::UserPrompts prompts;
         prompts.showError = [this](const QString&, const QString& text) { errors << text; };
-        prompts.confirm = [](const QString&, const QString&, bool) { return true; };
+        prompts.confirm = [this](const QString&, const QString& text, bool) {
+            confirmations << text;
+            return confirmAnswer;
+        };
+        prompts.askConflict = [this](const QString&) {
+            ++conflictQuestions;
+            return conflictAnswer;
+        };
         window->setPrompts(std::move(prompts));
     }
 
     fs::path work() const { return tmp / "work"; }
+
+    /// Blocks until queued file operations have finished.
+    void waitUntilIdle() {
+        if (!window->isBusy()) return;
+        QSignalSpy idle(window.get(), &FileManagerWindow::operationsIdle);
+        EXPECT_TRUE(idle.wait(10000));
+    }
 
     QStringList names() const {
         QStringList out;
@@ -198,4 +218,205 @@ TEST(FileManagerWindowTest, RemembersPreferences) {
     EXPECT_EQ(s.viewMode(), fm::ViewMode::Grid);
     EXPECT_EQ(s.theme(), "dark");
     EXPECT_EQ(s.favourites(), (QStringList{"/tmp", "/usr/share"}));
+}
+
+// --- file operations ---------------------------------------------------------
+
+TEST(FileManagerWindowOperationsTest, CreatesFolderAndFile) {
+    Fixture f;
+    f.window->navigateTo(f.work());
+
+    EXPECT_TRUE(f.window->createFolder("new folder"));
+    EXPECT_TRUE(fs::is_directory(f.work() / "new folder"));
+    EXPECT_TRUE(f.names().contains("new folder"));
+    EXPECT_EQ(f.window->selectedPaths(), (std::vector<fs::path>{f.work() / "new folder"}));
+
+    EXPECT_TRUE(f.window->createFile("todo.txt"));
+    EXPECT_TRUE(fs::is_regular_file(f.work() / "todo.txt"));
+    EXPECT_TRUE(f.errors.isEmpty());
+}
+
+TEST(FileManagerWindowOperationsTest, ReportsCreateFailures) {
+    Fixture f;
+    f.window->navigateTo(f.work());
+
+    EXPECT_FALSE(f.window->createFolder("docs"));
+    EXPECT_FALSE(f.window->createFile("a/b"));
+    EXPECT_EQ(f.errors.size(), 2);
+    EXPECT_EQ(TempDir::readFile(f.work() / "a.txt"), "aaaa");
+}
+
+TEST(FileManagerWindowOperationsTest, Renames) {
+    Fixture f;
+    f.window->navigateTo(f.work());
+
+    EXPECT_TRUE(f.window->renamePath(f.work() / "a.txt", "renamed.txt"));
+    EXPECT_TRUE(fs::exists(f.work() / "renamed.txt"));
+    EXPECT_FALSE(fs::exists(f.work() / "a.txt"));
+    EXPECT_TRUE(f.names().contains("renamed.txt"));
+
+    EXPECT_FALSE(f.window->renamePath(f.work() / "renamed.txt", "b.md"));
+    EXPECT_EQ(f.errors.size(), 1);
+    EXPECT_EQ(TempDir::readFile(f.work() / "b.md"), "bb");
+}
+
+TEST(FileManagerWindowOperationsTest, CopyAndPasteIntoAnotherFolder) {
+    Fixture f;
+    f.window->navigateTo(f.work());
+    f.window->selectPaths({f.work() / "a.txt", f.work() / "b.md"});
+    f.window->copySelection();
+
+    f.window->navigateTo(f.work() / "docs");
+    EXPECT_TRUE(f.window->canPaste());
+    f.window->paste();
+    f.waitUntilIdle();
+
+    EXPECT_EQ(TempDir::readFile(f.work() / "docs/a.txt"), "aaaa");
+    EXPECT_EQ(TempDir::readFile(f.work() / "docs/b.md"), "bb");
+    EXPECT_TRUE(fs::exists(f.work() / "a.txt")) << "copy keeps the source";
+    EXPECT_EQ(f.names(), (QStringList{"a.txt", "b.md", "inner.txt"})) << "the view refreshes";
+    EXPECT_TRUE(f.errors.isEmpty());
+}
+
+TEST(FileManagerWindowOperationsTest, CutAndPasteMoves) {
+    Fixture f;
+    f.window->navigateTo(f.work());
+    f.window->selectPaths({f.work() / "a.txt"});
+    f.window->cutSelection();
+
+    f.window->navigateTo(f.work() / "docs");
+    f.window->paste();
+    f.waitUntilIdle();
+
+    EXPECT_FALSE(fs::exists(f.work() / "a.txt"));
+    EXPECT_EQ(TempDir::readFile(f.work() / "docs/a.txt"), "aaaa");
+    EXPECT_FALSE(f.window->canPaste()) << "a cut can only be pasted once";
+}
+
+TEST(FileManagerWindowOperationsTest, PasteInPlaceDuplicates) {
+    Fixture f;
+    f.window->navigateTo(f.work());
+    f.window->selectPaths({f.work() / "a.txt"});
+    f.window->copySelection();
+    f.window->paste();
+    f.waitUntilIdle();
+
+    EXPECT_EQ(TempDir::readFile(f.work() / "a (1).txt"), "aaaa");
+    EXPECT_EQ(f.conflictQuestions, 0) << "duplicating in place needs no question";
+}
+
+TEST(FileManagerWindowOperationsTest, PasteConflictAsksAndAppliesTheAnswer) {
+    Fixture f;
+    f.tmp.writeFile("work/docs/a.txt", "existing");
+    f.window->navigateTo(f.work());
+    f.window->selectPaths({f.work() / "a.txt"});
+    f.window->copySelection();
+    f.window->navigateTo(f.work() / "docs");
+
+    f.conflictAnswer = fm::ConflictPolicy::Overwrite;
+    f.window->paste();
+    f.waitUntilIdle();
+
+    EXPECT_EQ(f.conflictQuestions, 1);
+    EXPECT_EQ(TempDir::readFile(f.work() / "docs/a.txt"), "aaaa");
+    EXPECT_TRUE(f.errors.isEmpty());
+}
+
+TEST(FileManagerWindowOperationsTest, PasteConflictCancelledChangesNothing) {
+    Fixture f;
+    f.tmp.writeFile("work/docs/a.txt", "existing");
+    f.window->navigateTo(f.work());
+    f.window->selectPaths({f.work() / "a.txt"});
+    f.window->copySelection();
+    f.window->navigateTo(f.work() / "docs");
+
+    f.conflictAnswer = std::nullopt;
+    f.window->paste();
+    f.waitUntilIdle();
+
+    EXPECT_EQ(f.conflictQuestions, 1);
+    EXPECT_EQ(TempDir::readFile(f.work() / "docs/a.txt"), "existing");
+    EXPECT_TRUE(f.errors.isEmpty());
+}
+
+TEST(FileManagerWindowOperationsTest, TrashAsksFirstAndMovesToTrash) {
+    Fixture f;
+    f.window->navigateTo(f.work());
+    f.window->selectPaths({f.work() / "a.txt"});
+
+    f.window->trashSelection();
+    f.waitUntilIdle();
+
+    ASSERT_EQ(f.confirmations.size(), 1);
+    EXPECT_TRUE(f.confirmations[0].contains("a.txt"));
+    EXPECT_FALSE(fs::exists(f.work() / "a.txt"));
+    EXPECT_EQ(TempDir::readFile(f.tmp / "Trash/files/a.txt"), "aaaa");
+    EXPECT_FALSE(f.names().contains("a.txt"));
+}
+
+TEST(FileManagerWindowOperationsTest, DecliningTheConfirmationKeepsEverything) {
+    Fixture f;
+    f.window->navigateTo(f.work());
+    f.window->selectPaths({f.work() / "a.txt", f.work() / "docs"});
+    f.confirmAnswer = false;
+
+    f.window->trashSelection();
+    f.window->deleteSelectionPermanently();
+    f.waitUntilIdle();
+
+    ASSERT_EQ(f.confirmations.size(), 2);
+    EXPECT_TRUE(f.confirmations[0].contains("2 items"));
+    EXPECT_TRUE(fs::exists(f.work() / "a.txt"));
+    EXPECT_TRUE(fs::exists(f.work() / "docs/inner.txt"));
+}
+
+TEST(FileManagerWindowOperationsTest, PermanentDeleteAsksFirstAndDeletes) {
+    Fixture f;
+    f.window->navigateTo(f.work());
+    f.window->selectPaths({f.work() / "docs"});
+
+    f.window->deleteSelectionPermanently();
+    f.waitUntilIdle();
+
+    ASSERT_EQ(f.confirmations.size(), 1);
+    EXPECT_TRUE(f.confirmations[0].contains("cannot be undone"));
+    EXPECT_FALSE(fs::exists(f.work() / "docs"));
+    EXPECT_FALSE(fs::exists(f.tmp / "Trash/files/docs"));
+}
+
+TEST(FileManagerWindowOperationsTest, NothingSelectedMeansNothingAsked) {
+    Fixture f;
+    f.window->navigateTo(f.work());
+    f.window->trashSelection();
+    f.window->deleteSelectionPermanently();
+    f.window->copySelection();
+    EXPECT_TRUE(f.confirmations.isEmpty());
+    EXPECT_FALSE(f.window->isBusy());
+}
+
+TEST(FileManagerWindowOperationsTest, OperationErrorsAreShown) {
+    Fixture f;
+    f.window->navigateTo(f.work());
+    f.window->selectPaths({f.work() / "a.txt"});
+    f.window->copySelection();
+    fs::remove(f.work() / "a.txt"); // vanishes before the paste
+
+    f.window->navigateTo(f.work() / "docs");
+    f.window->paste();
+    f.waitUntilIdle();
+
+    ASSERT_EQ(f.errors.size(), 1);
+    EXPECT_TRUE(f.errors[0].contains("a.txt"));
+}
+
+TEST(FileManagerWindowOperationsTest, ManagesFavourites) {
+    Fixture f;
+    f.window->navigateTo(f.work());
+    f.window->addFavourite(f.work() / "docs");
+    f.window->addFavourite(f.work() / "docs"); // no duplicates
+
+    const QString docs = QString::fromStdString((f.work() / "docs").string());
+    EXPECT_EQ(f.window->favourites(), (QStringList{docs}));
+    f.window->removeFavourite(f.work() / "docs");
+    EXPECT_TRUE(f.window->favourites().isEmpty());
 }

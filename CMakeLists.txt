@@ -54,6 +54,8 @@ if(FM_BUILD_APP)
     add_library(fm_ui STATIC
         ui/FileListModel.cpp
         ui/FileManagerWindow.cpp
+        ui/FileManagerWindowOperations.cpp
+        ui/FileOperationWorker.cpp
         ui/IconProvider.cpp
         ui/Settings.cpp
         ui/ThemeManager.cpp

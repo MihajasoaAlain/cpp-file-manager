@@ -25,6 +25,7 @@ if(FM_BUILD_APP)
     add_executable(fm_ui_tests
         QtTestMain.cpp
         FileListModelTest.cpp
+        FileOperationWorkerTest.cpp
         FileManagerWindowTest.cpp
     )
     target_link_libraries(fm_ui_tests PRIVATE fm_ui fm_options GTest::gtest Qt6::Test)
