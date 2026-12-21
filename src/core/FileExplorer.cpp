@@ -6,6 +6,7 @@
 #include <string_view>
 
 #include <pwd.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
@@ -39,63 +40,56 @@ int compareNames(const FileEntry& a, const FileEntry& b) {
     return a.name.compare(b.name);
 }
 
-FileEntry entryFrom(const fs::directory_entry& de) {
+std::chrono::system_clock::time_point toTimePoint(const struct timespec& ts) {
+    const auto sinceEpoch = std::chrono::seconds(ts.tv_sec) + std::chrono::nanoseconds(ts.tv_nsec);
+    return std::chrono::system_clock::time_point(
+        std::chrono::duration_cast<std::chrono::system_clock::duration>(sinceEpoch));
+}
+
+/// Describes one path with a single lstat(), plus one stat() for symlinks.
+/// Listing a large folder is dominated by these calls, so there must not be
+/// more of them than necessary.
+FileEntry entryFrom(const fs::path& path) {
     FileEntry e;
-    e.path = de.path();
-    e.name = e.path.filename().string();
+    e.path = path;
+    e.name = path.filename().string();
     e.isHidden = !e.name.empty() && e.name.front() == '.';
 
-    std::error_code ec;
-    const fs::file_status link = de.symlink_status(ec);
-    e.isSymlink = !ec && fs::is_symlink(link);
-
-    // status() follows symlinks, so a link is described by its target.
-    const fs::file_status target = de.status(ec);
-    if (ec || !fs::exists(target)) {
+    struct stat st {};
+    if (::lstat(path.c_str(), &st) != 0) {
+        e.type = FileType::Other; // vanished or unreadable
+        return e;
+    }
+    e.isSymlink = S_ISLNK(st.st_mode);
+    if (e.isSymlink && ::stat(path.c_str(), &st) != 0) {
+        // Dangling, or a loop: there is no target to describe.
         e.type = FileType::Other;
-        e.isBrokenSymlink = e.isSymlink;
+        e.isBrokenSymlink = true;
         return e;
     }
 
-    if (fs::is_directory(target)) {
+    // From here on `st` describes the target, so that a link to a directory
+    // can be opened like a directory.
+    if (S_ISDIR(st.st_mode)) {
         e.type = FileType::Directory;
-    } else if (fs::is_regular_file(target)) {
+    } else if (S_ISREG(st.st_mode)) {
         e.type = FileType::Regular;
-        const auto size = de.file_size(ec);
-        e.size = ec ? 0 : size;
+        e.size = static_cast<std::uintmax_t>(st.st_size);
     } else {
         e.type = FileType::Other;
     }
 
     if (e.type != FileType::Directory) {
-        std::string ext = e.path.extension().string();
+        const std::string ext = path.extension().string();
         if (!ext.empty()) e.extension = toLower(ext.substr(1));
     }
-
-    const auto mtime = de.last_write_time(ec);
-    if (!ec) {
-        e.modified = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
-            std::chrono::file_clock::to_sys(mtime));
-    }
+    e.modified = toTimePoint(st.st_mtim);
     return e;
 }
 
 } // namespace
 
-FileEntry makeEntry(const fs::path& p) {
-    std::error_code ec;
-    const fs::directory_entry de(p, ec);
-    if (ec) {
-        // The entry could not even be stat'ed; describe what the path tells us.
-        FileEntry e;
-        e.path = p;
-        e.name = p.filename().string();
-        e.isHidden = !e.name.empty() && e.name.front() == '.';
-        e.type = FileType::Other;
-        return e;
-    }
-    return entryFrom(de);
-}
+FileEntry makeEntry(const fs::path& p) { return entryFrom(p); }
 
 Result<std::vector<FileEntry>> FileExplorer::list(const fs::path& dir,
                                                   const ListOptions& opts) const {
@@ -115,7 +109,7 @@ Result<std::vector<FileEntry>> FileExplorer::list(const fs::path& dir,
     std::vector<FileEntry> entries;
     for (const fs::directory_iterator end; it != end; it.increment(ec)) {
         if (ec) return makeError(ec, dir);
-        FileEntry e = entryFrom(*it);
+        FileEntry e = entryFrom(it->path());
         if (e.isHidden && !opts.showHidden) continue;
         entries.push_back(std::move(e));
     }

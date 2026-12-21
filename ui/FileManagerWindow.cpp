@@ -335,11 +335,11 @@ void FileManagerWindow::createCentralWidget() {
     gridView_->setViewMode(QListView::IconMode);
     gridView_->setResizeMode(QListView::Adjust);
     gridView_->setMovement(QListView::Static);
-    gridView_->setUniformItemSizes(true);
     gridView_->setIconSize(QSize(48, 48));
-    gridView_->setGridSize(QSize(120, 100));
+    gridView_->setGridSize(QSize(132, 116)); // room for two lines of name
+    gridView_->setSpacing(4);
     gridView_->setWordWrap(true);
-    gridView_->setTextElideMode(Qt::ElideMiddle);
+    gridView_->setTextElideMode(Qt::ElideRight);
     gridView_->setSelectionMode(QAbstractItemView::ExtendedSelection);
     gridView_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     gridView_->setContextMenuPolicy(Qt::CustomContextMenu);

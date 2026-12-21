@@ -66,7 +66,7 @@ QTreeView::item:hover, QListView#grid::item:hover { background: #2b2e36; }
 QTreeView::item:selected, QListView#grid::item:selected {
     background: #2c3f66; color: #e6e7ea;
 }
-QListView#grid::item { padding: 6px; border-radius: 8px; }
+QListView#grid::item { padding: 4px 2px; border-radius: 8px; }
 
 QHeaderView::section {
     background: #1b1c20; color: #8b919c;

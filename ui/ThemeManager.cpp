@@ -8,6 +8,14 @@
 #include <QStyleFactory>
 #include <QStyleHints>
 
+// Q_INIT_RESOURCE must be used outside of any namespace.
+static void initThemeResources() {
+    // The .qrc is compiled into the fm_ui static library. Nothing references
+    // its registration object, so the linker would discard it; this call
+    // keeps it and registers the files.
+    Q_INIT_RESOURCE(resources);
+}
+
 namespace fm {
 
 namespace {
@@ -30,6 +38,7 @@ Colours coloursFor(ThemeManager::Theme theme) {
 } // namespace
 
 void ThemeManager::apply(QApplication& app, Theme theme) {
+    initThemeResources();
     // Fusion renders the same on every desktop and honours palettes fully,
     // which the native styles do not.
     app.setStyle(QStyleFactory::create(QStringLiteral("Fusion")));
