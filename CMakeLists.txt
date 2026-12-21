@@ -37,6 +37,7 @@ add_library(fm_core STATIC
     src/navigation/NavigationManager.cpp
     src/operations/FileOperations.cpp
     src/operations/Trash.cpp
+    src/search/FileSearch.cpp
 )
 target_include_directories(fm_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(fm_core PRIVATE fm_options)

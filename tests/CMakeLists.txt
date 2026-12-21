@@ -16,6 +16,7 @@ add_executable(fm_core_tests
     FileMetadataTest.cpp
     FileOperationsTest.cpp
     TrashTest.cpp
+    FileSearchTest.cpp
 )
 target_link_libraries(fm_core_tests PRIVATE fm_core fm_options GTest::gtest GTest::gtest_main)
 gtest_discover_tests(fm_core_tests DISCOVERY_TIMEOUT 60)
