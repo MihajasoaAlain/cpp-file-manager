@@ -20,3 +20,15 @@ add_executable(fm_core_tests
 )
 target_link_libraries(fm_core_tests PRIVATE fm_core fm_options GTest::gtest GTest::gtest_main)
 gtest_discover_tests(fm_core_tests DISCOVERY_TIMEOUT 60)
+
+if(FM_BUILD_APP)
+    add_executable(fm_ui_tests
+        QtTestMain.cpp
+        FileListModelTest.cpp
+        FileManagerWindowTest.cpp
+    )
+    target_link_libraries(fm_ui_tests PRIVATE fm_ui fm_options GTest::gtest Qt6::Test)
+    gtest_discover_tests(fm_ui_tests
+        DISCOVERY_TIMEOUT 60
+        PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+endif()
